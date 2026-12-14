@@ -681,6 +681,7 @@ export class TorboxDebridService
         nzbInfo = await this.torboxApi.usenet.getUsenetList(this.apiVersion, {
           limit: limit.toString(),
           offset: offset.toString(),
+          bypassCache: 'true',
         });
       } catch (error: any) {
         throw convertTorBoxError(error);

@@ -11,7 +11,7 @@ import {
   NotAnNzbError,
   NzbTooLargeError,
 } from '../utils/index.js';
-import { bufferToArrayBuffer, maybeGrabNzbForDirectUpload } from './utils.js';
+import { toNzbFile, maybeGrabNzbForDirectUpload } from './utils.js';
 import { DebridError, FileInfoSchema, PlaybackInfoSchema } from './base.js';
 import { TorboxDebridService } from './torbox.js';
 import { StremThruService } from './stremthru.js';
@@ -46,14 +46,21 @@ afterEach(() => {
   downloadManager.grabNzb = originalGrabNzb;
 });
 
-describe('bufferToArrayBuffer', () => {
-  it('copies only the exact slice for a subarray Buffer', () => {
+describe('toNzbFile', () => {
+  it('creates an application/x-nzb File with .nzb suffix and exact bytes', async () => {
     const backing = Buffer.from('xxHELLOyy', 'utf8');
     const slice = backing.subarray(2, 7);
-    const ab = bufferToArrayBuffer(slice);
-    assert.ok(ab instanceof ArrayBuffer);
-    assert.equal(ab.byteLength, 5);
-    assert.equal(Buffer.from(ab).toString('utf8'), 'HELLO');
+    const f = toNzbFile(slice, 'My/Release');
+    assert.ok(f instanceof File);
+    assert.equal(f.name, 'My_Release.nzb');
+    assert.equal(f.type, 'application/x-nzb');
+    assert.equal(await f.text(), 'HELLO');
+
+    const alreadyNamed = toNzbFile(slice, 'Already.NZB');
+    assert.equal(alreadyNamed.name, 'Already.NZB');
+
+    const fallback = toNzbFile(slice, '');
+    assert.equal(fallback.name, 'download.nzb');
   });
 });
 
@@ -289,7 +296,7 @@ describe('TorboxDebridService.addNzb', () => {
     return { service, calls };
   }
 
-  it('uploads raw NZB ArrayBuffer via file field when uploadDirectly is enabled', async () => {
+  it('uploads raw NZB File with .nzb filename and application/x-nzb when uploadDirectly is enabled', async () => {
     setUploadEnabled(true);
     const controller = new AbortController();
     let grabbedSignal: AbortSignal | undefined;
@@ -301,7 +308,7 @@ describe('TorboxDebridService.addNzb', () => {
     const { service, calls } = makeTorboxService();
     const download = await service.addNzb(
       NZB_URL,
-      'Test.Release.nzb',
+      'Test.Release',
       true,
       controller.signal
     );
@@ -310,13 +317,13 @@ describe('TorboxDebridService.addNzb', () => {
     assert.equal(grabbedSignal, controller.signal);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].apiVersion, 'v1');
-    assert.equal(calls[0].body.name, 'Test.Release.nzb');
+    assert.equal(calls[0].body.name, 'Test.Release');
     assert.equal(calls[0].body.link, undefined);
-    assert.ok(calls[0].body.file instanceof ArrayBuffer);
-    assert.equal(
-      Buffer.from(calls[0].body.file as ArrayBuffer).toString('utf8'),
-      SAMPLE_NZB.toString('utf8')
-    );
+    assert.ok(calls[0].body.file instanceof File);
+    const uploaded = calls[0].body.file as File;
+    assert.equal(uploaded.name, 'Test.Release.nzb');
+    assert.equal(uploaded.type, 'application/x-nzb');
+    assert.equal(await uploaded.text(), SAMPLE_NZB.toString('utf8'));
   });
 
   it('passes NZB link when uploadDirectly is false', async () => {

@@ -19,7 +19,7 @@ import {
   parseFileNames,
   selectableFileNames,
   maybeGrabNzbForDirectUpload,
-  bufferToArrayBuffer,
+  toNzbFile,
 } from './utils.js';
 import {
   DebridServiceConfig,
@@ -349,9 +349,19 @@ export class TorboxDebridService
           bytes: file.length,
         });
       }
+      // @torbox/torbox-api types `file` as ArrayBuffer, but its `toFormData`
+      // turns ArrayBuffer into `new Blob([buf])` (filename="blob",
+      // application/octet-stream), which TorBox rejects with BOZO_NZB.
+      // Passing a `File` falls through to `formData.append('file', value)`
+      // and preserves the `.nzb` filename and `application/x-nzb` MIME type.
       const res = await this.torboxApi.usenet.createUsenetDownload(
         this.apiVersion,
-        file ? { file: bufferToArrayBuffer(file), name } : { link: nzb, name }
+        file
+          ? {
+              file: toNzbFile(file, name) as unknown as ArrayBuffer,
+              name,
+            }
+          : { link: nzb, name }
       );
 
       if (!res.data?.data?.usenetdownloadId) {

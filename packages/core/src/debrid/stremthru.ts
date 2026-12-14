@@ -20,6 +20,7 @@ import {
   selectableFileNames,
   selectableFiles,
   maybeGrabNzbForDirectUpload,
+  toNzbFile,
 } from './utils.js';
 import {
   DebridServiceConfig,
@@ -709,13 +710,7 @@ export class StremThruService
         });
       }
       const result = await this.stremthru.store.addNewz(
-        file
-          ? {
-              file: new File([new Uint8Array(file)], name, {
-                type: 'application/x-nzb',
-              }),
-            }
-          : { link: nzb }
+        file ? { file: toNzbFile(file, name) } : { link: nzb }
       );
       assert.ok(
         result?.data,

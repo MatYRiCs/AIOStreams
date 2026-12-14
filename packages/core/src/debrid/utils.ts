@@ -128,11 +128,12 @@ export async function maybeGrabNzbForDirectUpload(
   }
 }
 
-export function bufferToArrayBuffer(buf: Buffer): ArrayBuffer {
-  return buf.buffer.slice(
-    buf.byteOffset,
-    buf.byteOffset + buf.byteLength
-  ) as ArrayBuffer;
+export function toNzbFile(buf: Buffer, name?: string): File {
+  const base = (name?.trim() || 'download').replace(/[/\\]/g, '_');
+  const filename = base.toLowerCase().endsWith('.nzb') ? base : `${base}.nzb`;
+  return new File([new Uint8Array(buf)], filename, {
+    type: 'application/x-nzb',
+  });
 }
 
 /**

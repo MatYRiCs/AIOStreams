@@ -248,6 +248,18 @@ export class TorboxDebridService
     return this.stremthru.generateTorrentLink(link, clientIp);
   }
 
+  private static getDirectUploadHashAliasCache(): Cache<string, string> {
+    return Cache.getInstance<string, string>(
+      'tb:nzb-hash-alias',
+      10_000,
+      appConfig.bootstrap.nodeEnv === 'test'
+        ? 'memory'
+        : appConfig.bootstrap.redisUri
+          ? 'redis'
+          : 'sql'
+    );
+  }
+
   public async checkNzbs(
     nzbs: { name?: string; hash?: string }[]
   ): Promise<DebridDownload[]> {
@@ -255,27 +267,36 @@ export class TorboxDebridService
     if (nzbs.length === 0) {
       return [];
     }
+    const aliasCache = TorboxDebridService.getDirectUploadHashAliasCache();
     const cachedResults: DebridDownload[] = [];
-    const hashesToCheck: string[] = [];
+    const hashesToCheck = new Set<string>();
+    const queryHashToUrlHashes = new Map<string, string[]>();
+
     for (const { hash } of nzbs as { hash: string }[]) {
-      const cacheKey = getSimpleTextHash(hash);
+      const alias = await aliasCache.get(hash).catch(() => undefined);
+      const queryHash = alias ?? hash;
+      const list = queryHashToUrlHashes.get(queryHash) ?? [];
+      list.push(hash);
+      queryHashToUrlHashes.set(queryHash, list);
+
+      const cacheKey = getSimpleTextHash(queryHash);
       const cached =
         await TorboxDebridService.instantAvailabilityCache.get(cacheKey);
       if (cached) {
-        cachedResults.push(cached);
+        cachedResults.push(queryHash === hash ? cached : { ...cached, hash });
       } else {
-        hashesToCheck.push(hash);
+        hashesToCheck.add(queryHash);
       }
     }
 
-    if (hashesToCheck.length > 0) {
-      let newResults: DebridDownload[] = [];
+    if (hashesToCheck.size > 0) {
+      const newResults: DebridDownload[] = [];
 
       try {
         const result = await this.torboxApi.usenet.getUsenetCachedAvailability(
           this.apiVersion,
           {
-            hashes: hashesToCheck,
+            hashes: Array.from(hashesToCheck),
             format: 'list',
             listFiles: 'true',
           }
@@ -303,28 +324,39 @@ export class TorboxDebridService
           );
         }
 
-        newResults = result.data.data.map((item) => ({
-          id: -1,
-          hash: item.hash,
-          status: 'cached' as const,
-          size: item.size,
-          files: item.files?.map((file) => ({
-            id: file.id,
-            name: file.shortName ?? file.name ?? '',
-            size: file.size ?? 0,
-            mimeType: file.mimetype,
-          })),
-        }));
-
-        newResults
-          .filter((item) => item.hash)
-          .forEach((item) => {
+        for (const item of result.data.data) {
+          const baseItem: DebridDownload = {
+            id: -1,
+            hash: item.hash,
+            status: 'cached' as const,
+            size: item.size,
+            files: item.files?.map((file) => ({
+              id: file.id,
+              name: file.shortName ?? file.name ?? '',
+              size: file.size ?? 0,
+              mimeType: file.mimetype,
+            })),
+          };
+          if (baseItem.hash) {
             TorboxDebridService.instantAvailabilityCache.set(
-              getSimpleTextHash(item.hash!),
-              item,
+              getSimpleTextHash(baseItem.hash),
+              baseItem,
               appConfig.builtins.debrid.instantAvailabilityCacheTtl
             );
-          });
+            const urlHashes = queryHashToUrlHashes.get(baseItem.hash) ?? [
+              baseItem.hash,
+            ];
+            for (const urlHash of urlHashes) {
+              newResults.push(
+                urlHash === baseItem.hash
+                  ? baseItem
+                  : { ...baseItem, hash: urlHash }
+              );
+            }
+          } else {
+            newResults.push(baseItem);
+          }
+        }
       } catch (error: any) {
         throw convertTorBoxError(error);
       }
@@ -378,10 +410,27 @@ export class TorboxDebridService
       const usenetDownload = await this.listNzbs(
         res.data.data.usenetdownloadId.toString()
       );
-      if (Array.isArray(usenetDownload)) {
-        return usenetDownload[0];
+      const download = Array.isArray(usenetDownload)
+        ? usenetDownload[0]
+        : usenetDownload;
+
+      // Remember URL hash -> TorBox file-content hash so subsequent checkNzbs()
+      // lookups can detect cached availability for NZBs uploaded directly.
+      const uploadedHash = res.data.data.hash ?? download?.hash;
+      if (file && uploadedHash) {
+        const urlHash = hashNzbUrl(nzb, false);
+        if (urlHash !== uploadedHash) {
+          await TorboxDebridService.getDirectUploadHashAliasCache()
+            .set(urlHash, uploadedHash, Time.Day * 30, true)
+            .catch((err) =>
+              logger.debug(`Failed to cache direct-upload NZB hash alias`, {
+                err: err instanceof Error ? err.message : String(err),
+              })
+            );
+        }
       }
-      return usenetDownload;
+
+      return download;
     } catch (error: any) {
       throw convertTorBoxError(error);
     }

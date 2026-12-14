@@ -11,7 +11,7 @@ import {
   NotAnNzbError,
   NzbTooLargeError,
 } from '../utils/index.js';
-import { toNzbFile, maybeGrabNzbForDirectUpload } from './utils.js';
+import { toNzbFile, hashNzbUrl, maybeGrabNzbForDirectUpload } from './utils.js';
 import { DebridError, FileInfoSchema, PlaybackInfoSchema } from './base.js';
 import { TorboxDebridService } from './torbox.js';
 import { StremThruService } from './stremthru.js';
@@ -341,6 +341,59 @@ describe('TorboxDebridService.addNzb', () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].body.link, NZB_URL);
     assert.equal(calls[0].body.file, undefined);
+  });
+
+  it('remembers URL hash -> TorBox file hash alias so subsequent checkNzbs reports cached', async () => {
+    setUploadEnabled(true);
+    const aliasNzbUrl =
+      'https://indexer.example/getnzb/unique-alias-test.nzb?i=1&r=secret';
+    const urlHash = hashNzbUrl(aliasNzbUrl, false);
+    const fileHash = 'deadbeefcafe1234567890abcdef1234';
+
+    downloadManager.grabNzb = async () => SAMPLE_NZB;
+
+    const { service } = makeTorboxService();
+    const checkedBatches: string[][] = [];
+    (service as any).torboxApi.usenet.createUsenetDownload = async () => ({
+      data: { data: { usenetdownloadId: 77, hash: fileHash } },
+      metadata: { status: 200, statusText: 'OK', headers: {} },
+    });
+    (service as any).torboxApi.usenet.getUsenetCachedAvailability = async (
+      _apiVersion: string,
+      params: { hashes: string[] }
+    ) => {
+      checkedBatches.push(params.hashes);
+      return {
+        data: {
+          success: true,
+          data: [
+            {
+              hash: fileHash,
+              size: 1024,
+              files: [{ id: 1, shortName: 'Movie.mkv', size: 1024 }],
+            },
+          ],
+        },
+        metadata: { status: 200, statusText: 'OK', headers: {} },
+      };
+    };
+
+    await service.addNzb(aliasNzbUrl, 'Movie', true);
+
+    // First checkNzbs queries TorBox using the file-content hash and maps back to urlHash
+    const first = await service.checkNzbs([{ name: 'Movie', hash: urlHash }]);
+    assert.deepEqual(checkedBatches, [[fileHash]]);
+    assert.equal(first.length, 1);
+    assert.equal(first[0].hash, urlHash);
+    assert.equal(first[0].status, 'cached');
+    assert.equal(first[0].files?.[0]?.name, 'Movie.mkv');
+
+    // Second checkNzbs hits instantAvailabilityCache and still maps back to urlHash
+    const second = await service.checkNzbs([{ name: 'Movie', hash: urlHash }]);
+    assert.equal(checkedBatches.length, 1);
+    assert.equal(second.length, 1);
+    assert.equal(second[0].hash, urlHash);
+    assert.equal(second[0].status, 'cached');
   });
 });
 

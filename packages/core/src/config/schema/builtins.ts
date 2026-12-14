@@ -200,6 +200,16 @@ export const builtinsSchema = {
       requiresRestart: false,
       secret: false,
     },
+    uploadNzbDirectlyEnabled: {
+      schema: z.boolean(),
+      default: false,
+      label: 'Upload NZBs directly',
+      description:
+        'Makes the "Upload NZBs Directly" option available on indexer addons (Newznab, NZBHydra), which downloads non-proxied NZBs on the server and uploads their bytes directly instead of passing their URL, where supported (TorBox, StremThru). Helps when a debrid service cannot fetch an indexer link itself, when the indexer blocks the debrid service, or when you want to avoid exposing a public NZB proxy endpoint.',
+      env: 'BUILTIN_DEBRID_UPLOAD_NZB_DIRECTLY_ENABLED',
+      requiresRestart: false,
+      secret: false,
+    },
     metadataStore: {
       schema: z.union([debridStore, z.null()]),
       default: null,

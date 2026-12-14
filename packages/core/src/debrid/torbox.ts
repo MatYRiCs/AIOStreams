@@ -18,6 +18,8 @@ import {
   removeDownloadOnAbort,
   parseFileNames,
   selectableFileNames,
+  maybeGrabNzbForDirectUpload,
+  bufferToArrayBuffer,
 } from './utils.js';
 import {
   DebridServiceConfig,
@@ -333,14 +335,23 @@ export class TorboxDebridService
     return cachedResults;
   }
 
-  public async addNzb(nzb: string, name: string): Promise<DebridDownload> {
+  public async addNzb(
+    nzb: string,
+    name: string,
+    uploadDirectly?: boolean,
+    signal?: AbortSignal
+  ): Promise<DebridDownload> {
+    const file = await maybeGrabNzbForDirectUpload(nzb, uploadDirectly, signal);
     try {
+      if (file) {
+        logger.debug(`Uploading grabbed NZB directly to TorBox`, {
+          name,
+          bytes: file.length,
+        });
+      }
       const res = await this.torboxApi.usenet.createUsenetDownload(
         this.apiVersion,
-        {
-          link: nzb,
-          name,
-        }
+        file ? { file: bufferToArrayBuffer(file), name } : { link: nzb, name }
       );
 
       if (!res.data?.data?.usenetdownloadId) {
@@ -718,7 +729,7 @@ export class TorboxDebridService
     autoRemoveDownloads?: boolean,
     signal?: AbortSignal
   ): Promise<string | undefined> {
-    const { nzb, metadata, hash } = playbackInfo;
+    const { nzb, metadata, hash, uploadDirectly } = playbackInfo;
     const cacheKey = buildResolveKey(
       'tb:cache',
       this.serviceName,
@@ -790,9 +801,10 @@ export class TorboxDebridService
     } else {
       logger.debug(`Adding usenet download for ${makeUrlLogSafe(nzb)}`, {
         hash,
+        uploadDirectly,
       });
 
-      usenetDownload = await this.addNzb(nzb, filename);
+      usenetDownload = await this.addNzb(nzb, filename, uploadDirectly, signal);
 
       logger.debug(`Usenet download added for ${makeUrlLogSafe(nzb)}`, {
         status: usenetDownload.status,

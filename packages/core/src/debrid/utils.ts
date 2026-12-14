@@ -11,6 +11,10 @@ import {
   toUrlSafeBase64,
   fromUrlSafeBase64,
   ParsedMediaInfo,
+  downloadManager,
+  GrabHttpError,
+  NotAnNzbError,
+  NzbTooLargeError,
 } from '../utils/index.js';
 import { promises as fs } from 'fs';
 import path from 'path';
@@ -18,6 +22,7 @@ import { createHash } from 'crypto';
 import {
   DebridFile,
   DebridDownload,
+  DebridError,
   PlaybackInfo,
   ServiceAuth,
   FileInfo,
@@ -56,6 +61,78 @@ export function cleanNzbUrl(url: string): string {
     cleaned = cleaned.substring(0, hIndex);
   }
   return cleaned;
+}
+
+export async function maybeGrabNzbForDirectUpload(
+  nzb: string,
+  requestedByIndexer?: boolean,
+  signal?: AbortSignal
+): Promise<Buffer | null> {
+  if (
+    !appConfig.builtins.debrid.uploadNzbDirectlyEnabled ||
+    !requestedByIndexer
+  ) {
+    return null;
+  }
+  try {
+    return await downloadManager.grabNzb(nzb, { signal });
+  } catch (err) {
+    if (signal?.aborted) {
+      throw err;
+    }
+    if (err instanceof NotAnNzbError) {
+      throw new DebridError(err.message, {
+        statusCode: 502,
+        statusText: 'Bad Gateway',
+        code: 'BAD_GATEWAY',
+        headers: {},
+        body: null,
+        type: 'upstream_error',
+        cause: err,
+      });
+    }
+    if (err instanceof NzbTooLargeError) {
+      throw new DebridError(err.message, {
+        statusCode: 413,
+        statusText: 'Payload Too Large',
+        code: 'BAD_REQUEST',
+        headers: {},
+        body: null,
+        type: 'api_error',
+        cause: err,
+      });
+    }
+    if (err instanceof GrabHttpError) {
+      throw new DebridError(
+        `Failed to grab NZB for direct upload: ${err.message}`,
+        {
+          statusCode: err.status >= 400 && err.status < 600 ? err.status : 502,
+          statusText: 'Bad Gateway',
+          code: 'BAD_GATEWAY',
+          headers: {},
+          body: null,
+          type: 'upstream_error',
+          cause: err,
+        }
+      );
+    }
+    throw new DebridError('Failed to grab NZB for direct upload', {
+      statusCode: 502,
+      statusText: 'Bad Gateway',
+      code: 'BAD_GATEWAY',
+      headers: {},
+      body: null,
+      type: 'upstream_error',
+      cause: err,
+    });
+  }
+}
+
+export function bufferToArrayBuffer(buf: Buffer): ArrayBuffer {
+  return buf.buffer.slice(
+    buf.byteOffset,
+    buf.byteOffset + buf.byteLength
+  ) as ArrayBuffer;
 }
 
 /**
@@ -252,6 +329,7 @@ export interface NZB extends BaseFile {
   type: 'usenet';
   hash: string;
   nzb: string;
+  uploadDirectly?: boolean;
   easynewsUrl?: string;
   serviceItemId?: string;
   releaseKey?: string;

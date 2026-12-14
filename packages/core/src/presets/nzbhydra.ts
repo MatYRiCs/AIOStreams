@@ -117,6 +117,18 @@ export class NZBHydraPreset extends NewznabPreset {
         type: 'password',
         required: false,
       },
+      ...(appConfig.builtins.debrid.uploadNzbDirectlyEnabled
+        ? [
+            {
+              id: 'uploadNzbDirectly',
+              name: 'Upload NZBs Directly',
+              description:
+                'Instead of proxying, download the NZB on the AIOStreams server and upload its bytes directly to the debrid/usenet service, where supported (TorBox, StremThru). Avoids exposing a public proxy URL.',
+              type: 'boolean',
+              default: false,
+            } satisfies Option,
+          ]
+        : []),
       {
         id: 'searchMode',
         name: 'Search Mode',
@@ -228,6 +240,7 @@ export class NZBHydraPreset extends NewznabPreset {
       apiPath: '/api',
       apiKey: nzbhydraApiKey,
       proxyAuth: options.proxyAuth,
+      uploadNzbDirectly: options.uploadNzbDirectly ?? false,
       forceQuerySearch: options.forceQuerySearch ?? true,
       forceInitialLimit: options.initialLimit ?? 250,
       paginate: options.paginate ?? false,

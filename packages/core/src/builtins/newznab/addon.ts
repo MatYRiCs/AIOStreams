@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ParsedId } from '../../utils/id-parser.js';
-import { constants, createLogger } from '../../utils/index.js';
+import { appConfig, constants, createLogger } from '../../utils/index.js';
 import { Torrent, NZB } from '../../debrid/index.js';
 import { SearchMetadata } from '../base/debrid.js';
 import { hashNzbUrl, prowlarrNzbHash } from '../../debrid/utils.js';
@@ -24,6 +24,7 @@ class NewznabApi extends BaseNabApi<'newznab'> {
 
 export const NewznabAddonConfigSchema = NabAddonConfigSchema.extend({
   proxyAuth: z.string().optional(),
+  uploadNzbDirectly: z.boolean().optional(),
 });
 export type NewznabAddonConfig = z.infer<typeof NewznabAddonConfigSchema>;
 
@@ -130,7 +131,14 @@ export class NewznabAddon extends BaseNabAddon<NewznabAddonConfig, NewznabApi> {
       nzbs.push(nzb);
     }
 
-    if (this.userData.proxyAuth) {
+    if (
+      this.userData.uploadNzbDirectly &&
+      appConfig.builtins.debrid.uploadNzbDirectlyEnabled
+    ) {
+      for (const nzb of nzbs) {
+        nzb.uploadDirectly = true;
+      }
+    } else if (this.userData.proxyAuth) {
       await proxyNzbs(nzbs, this.userData.proxyAuth);
     }
     return nzbs;

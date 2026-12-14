@@ -50,13 +50,13 @@ There are three flavours of Usenet playback in AIOStreams:
 
 All of the NNTP streamers pull articles straight from your provider — the difference is which piece of software does the streaming, and therefore where it has to run:
 
-| Service                                | How it plays                                         | Streaming runs on         | You need                                                                                                             |
-| -------------------------------------- | ---------------------------------------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| **AIOStreams** (built-in engine)       | Streams over NNTP from your provider                 | Your AIOStreams instance  | Your own instance (self-hosted or a private [ElfHosted](#zero-setup-the-elfhosted-bundle) one), a provider, indexers |
-| **NzbDAV / AltMount / StremThru Newz** | Streams over NNTP from your provider                 | The tool's server         | A self-hosted tool, a provider, indexers                                                                             |
-| **NNTP**                               | Streams over NNTP from your provider                 | Inside the client         | A client with its own usenet engine, a provider, indexers                                                            |
-| **TorBox**                             | Full download to TorBox first, then instant playback | TorBox's servers          | A TorBox Pro plan, indexers                                                                                          |
-| **Easynews**                           | Direct HTTP from Easynews                            | Easynews' servers         | An Easynews subscription                                                                                             |
+| Service                                | How it plays                                         | Streaming runs on        | You need                                                                                                             |
+| -------------------------------------- | ---------------------------------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| **AIOStreams** (built-in engine)       | Streams over NNTP from your provider                 | Your AIOStreams instance | Your own instance (self-hosted or a private [ElfHosted](#zero-setup-the-elfhosted-bundle) one), a provider, indexers |
+| **NzbDAV / AltMount / StremThru Newz** | Streams over NNTP from your provider                 | The tool's server        | A self-hosted tool, a provider, indexers                                                                             |
+| **NNTP**                               | Streams over NNTP from your provider                 | Inside the client        | A client with its own usenet engine, a provider, indexers                                                            |
+| **TorBox**                             | Full download to TorBox first, then instant playback | TorBox's servers         | A TorBox Pro plan, indexers                                                                                          |
+| **Easynews**                           | Direct HTTP from Easynews                            | Easynews' servers        | An Easynews subscription                                                                                             |
 
 <Callout type="info">
   **Which one?** If you run your own AIOStreams instance (or a private
@@ -534,6 +534,17 @@ The Newznab addon has an **AIOStreams Proxy Auth** option (a `username:password`
 
 - The **built-in engine** — AIOStreams already grabs the NZB itself.
 - **NzbDAV / AltMount / StremThru Newz co-hosted with AIOStreams** — the tool most likely shares AIOStreams' IP anyway, so proxying just adds a hop. The only reasons to still enable it here are to reuse AIOStreams' [NZB grab cache](#the-nzb-grab-cache) or to centrally apply the [outbound request controls](#outbound-request-controls) (header overrides, HTTP proxies) when the tool doesn't support them itself.
+
+### Uploading NZBs Directly
+
+If you self-host AIOStreams on a private network (for example behind a LAN firewall, VPN, or Tailscale) and do **not** want to expose a public NZB proxy endpoint for external services to call back into, you can enable **Upload NZBs directly** (`BUILTIN_DEBRID_UPLOAD_NZB_DIRECTLY_ENABLED=true`, or **Dashboard → Settings → Built-ins → Debrid → Upload NZBs directly**).
+
+Once enabled on the instance, Newznab and NZBHydra addons gain an **Upload NZBs Directly** toggle right under **AIOStreams Proxy Auth**. When turned on:
+
+- AIOStreams downloads the `.nzb` file itself on the server using its own download manager (applying `maxNzbSize` checks, NZB content validation, and `[nzb_grabs]` [outbound request controls](#outbound-request-controls)) and uploads the raw file bytes directly over an **outbound** request to the playback service — requiring **zero inbound exposure** of your AIOStreams instance.
+- The indexer only ever sees your AIOStreams instance's IP for both searching and grabbing, just like with NZB proxying.
+- **Supported services:** **TorBox** and **StremThru**. Services that do not accept direct NZB file uploads fall back to receiving the unproxied NZB URL.
+- **Trade-off with TorBox cache checks:** TorBox's instant-availability (`checkcached`) endpoint matches releases by hashing the NZB URL or the uploaded `.nzb` file. Because uploading a `.nzb` file directly does not pass an NZB URL to TorBox, results may not match URL-based cached entries on TorBox before playback — if a release is already cached on TorBox by content hash, TorBox will still resolve it immediately once uploaded, otherwise it downloads normally.
 
 ### The NZB Grab Cache
 

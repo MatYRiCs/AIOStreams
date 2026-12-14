@@ -239,6 +239,18 @@ export class NewznabPreset extends BuiltinAddonPreset {
         type: 'password',
         required: false,
       },
+      ...(appConfig.builtins.debrid.uploadNzbDirectlyEnabled
+        ? [
+            {
+              id: 'uploadNzbDirectly',
+              name: 'Upload NZBs Directly',
+              description:
+                'Instead of proxying, download the NZB on the AIOStreams server and upload its bytes directly to the debrid/usenet service, where supported (TorBox, StremThru). Avoids exposing a public proxy URL.',
+              type: 'boolean',
+              default: false,
+            } satisfies Option,
+          ]
+        : []),
       {
         id: 'timeout',
         name: 'Timeout (ms)',
@@ -465,6 +477,7 @@ export class NewznabPreset extends BuiltinAddonPreset {
       apiPath: '',
       apiKey: options.api?.apiKey,
       proxyAuth: options.proxyAuth,
+      uploadNzbDirectly: options.uploadNzbDirectly ?? false,
       forceQuerySearch: options.forceQuerySearch ?? false,
       paginate: options.paginate ?? false,
       seasonEpisodeStrategy: options.seasonEpisodeStrategy ?? 'episode',

@@ -76,6 +76,7 @@ async function buildPlaybackInfo(
     title: fileInfo.title,
     hash: fileInfo.hash,
     nzb: fileInfo.nzb,
+    uploadDirectly: fileInfo.uploadDirectly,
     releaseKey: fileInfo.releaseKey,
     indexer: fileInfo.indexer,
     infoUrl: fileInfo.infoUrl,

@@ -1,0 +1,392 @@
+import { afterEach, before, describe, it, mock } from 'node:test';
+import assert from 'node:assert/strict';
+// Load the core entry point first; debrid services and builtins share an import graph.
+import '../index.js';
+import { settingsStore } from '../config/index.js';
+import { SettingsRepository } from '../db/repositories/settings.js';
+import {
+  appConfig,
+  downloadManager,
+  GrabHttpError,
+  NotAnNzbError,
+  NzbTooLargeError,
+} from '../utils/index.js';
+import { bufferToArrayBuffer, maybeGrabNzbForDirectUpload } from './utils.js';
+import { DebridError, FileInfoSchema, PlaybackInfoSchema } from './base.js';
+import { TorboxDebridService } from './torbox.js';
+import { StremThruService } from './stremthru.js';
+import { NewznabPreset } from '../presets/newznab.js';
+import { NZBHydraPreset } from '../presets/nzbhydra.js';
+import { NewznabAddon } from '../builtins/newznab/addon.js';
+
+const SAMPLE_NZB = Buffer.from(
+  '<?xml version="1.0" encoding="UTF-8"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"></nzb>',
+  'utf8'
+);
+const NZB_URL = 'https://indexer.example/api?t=get&id=12345&apikey=secret';
+
+let originalUploadEnabled = false;
+const originalGrabNzb = downloadManager.grabNzb.bind(downloadManager);
+
+function setUploadEnabled(value: boolean) {
+  (
+    appConfig.builtins.debrid as { uploadNzbDirectlyEnabled: boolean }
+  ).uploadNzbDirectlyEnabled = value;
+}
+
+before(async () => {
+  mock.method(SettingsRepository, 'getAll', async () => []);
+  mock.method(SettingsRepository, 'getVersion', async () => 0);
+  await settingsStore.initialise();
+  originalUploadEnabled = appConfig.builtins.debrid.uploadNzbDirectlyEnabled;
+});
+
+afterEach(() => {
+  setUploadEnabled(originalUploadEnabled);
+  downloadManager.grabNzb = originalGrabNzb;
+});
+
+describe('bufferToArrayBuffer', () => {
+  it('copies only the exact slice for a subarray Buffer', () => {
+    const backing = Buffer.from('xxHELLOyy', 'utf8');
+    const slice = backing.subarray(2, 7);
+    const ab = bufferToArrayBuffer(slice);
+    assert.ok(ab instanceof ArrayBuffer);
+    assert.equal(ab.byteLength, 5);
+    assert.equal(Buffer.from(ab).toString('utf8'), 'HELLO');
+  });
+});
+
+describe('maybeGrabNzbForDirectUpload', () => {
+  it('returns null without grabbing when global setting is disabled', async () => {
+    setUploadEnabled(false);
+    let called = false;
+    downloadManager.grabNzb = async () => {
+      called = true;
+      return SAMPLE_NZB;
+    };
+
+    const result = await maybeGrabNzbForDirectUpload(NZB_URL, true);
+    assert.equal(result, null);
+    assert.equal(called, false);
+  });
+
+  it('returns null without grabbing when indexer did not request direct upload', async () => {
+    setUploadEnabled(true);
+    let called = false;
+    downloadManager.grabNzb = async () => {
+      called = true;
+      return SAMPLE_NZB;
+    };
+
+    assert.equal(await maybeGrabNzbForDirectUpload(NZB_URL, false), null);
+    assert.equal(await maybeGrabNzbForDirectUpload(NZB_URL, undefined), null);
+    assert.equal(called, false);
+  });
+
+  it('grabs the NZB via downloadManager.grabNzb and forwards AbortSignal', async () => {
+    setUploadEnabled(true);
+    const controller = new AbortController();
+    let seenUrl: string | undefined;
+    let seenSignal: AbortSignal | undefined;
+
+    downloadManager.grabNzb = async (url, opts) => {
+      seenUrl = url;
+      seenSignal = opts?.signal;
+      return SAMPLE_NZB;
+    };
+
+    const buf = await maybeGrabNzbForDirectUpload(
+      NZB_URL,
+      true,
+      controller.signal
+    );
+    assert.equal(seenUrl, NZB_URL);
+    assert.equal(seenSignal, controller.signal);
+    assert.deepEqual(buf, SAMPLE_NZB);
+  });
+
+  it('maps NotAnNzbError, NzbTooLargeError, and GrabHttpError to DebridError', async () => {
+    setUploadEnabled(true);
+
+    downloadManager.grabNzb = async () => {
+      throw new NotAnNzbError('HTML page');
+    };
+    await assert.rejects(
+      () => maybeGrabNzbForDirectUpload(NZB_URL, true),
+      (err: unknown) =>
+        err instanceof DebridError &&
+        err.statusCode === 502 &&
+        err.type === 'upstream_error'
+    );
+
+    downloadManager.grabNzb = async () => {
+      throw new NzbTooLargeError(50_000_000, 10_000_000);
+    };
+    await assert.rejects(
+      () => maybeGrabNzbForDirectUpload(NZB_URL, true),
+      (err: unknown) => err instanceof DebridError && err.statusCode === 413
+    );
+
+    downloadManager.grabNzb = async () => {
+      throw new GrabHttpError(403, 'Forbidden');
+    };
+    await assert.rejects(
+      () => maybeGrabNzbForDirectUpload(NZB_URL, true),
+      (err: unknown) => err instanceof DebridError && err.statusCode === 403
+    );
+  });
+
+  it('rethrows abort errors unchanged when signal is aborted', async () => {
+    setUploadEnabled(true);
+    const controller = new AbortController();
+    const abortErr = new Error('aborted');
+    controller.abort(abortErr);
+
+    downloadManager.grabNzb = async () => {
+      throw abortErr;
+    };
+
+    await assert.rejects(
+      () => maybeGrabNzbForDirectUpload(NZB_URL, true, controller.signal),
+      (err: unknown) => err === abortErr
+    );
+  });
+});
+
+describe('NewznabPreset & NZBHydraPreset uploadNzbDirectly option', () => {
+  for (const [name, Preset] of [
+    ['NewznabPreset', NewznabPreset],
+    ['NZBHydraPreset', NZBHydraPreset],
+  ] as const) {
+    it(`${name} gates uploadNzbDirectly behind uploadNzbDirectlyEnabled`, () => {
+      setUploadEnabled(false);
+      assert.equal(
+        Preset.METADATA.OPTIONS.some((o) => o.id === 'uploadNzbDirectly'),
+        false
+      );
+
+      setUploadEnabled(true);
+      const ids = Preset.METADATA.OPTIONS.map((o) => o.id);
+      const proxyIdx = ids.indexOf('proxyAuth');
+      const uploadIdx = ids.indexOf('uploadNzbDirectly');
+      assert.ok(proxyIdx >= 0);
+      assert.equal(uploadIdx, proxyIdx + 1);
+    });
+  }
+});
+
+describe('NewznabAddon direct NZB upload tagging', () => {
+  function createAddon(uploadNzbDirectly: boolean) {
+    const addon = new NewznabAddon({
+      url: 'https://indexer.example/api',
+      apiKey: 'test-key',
+      services: [{ id: 'torbox', credential: 'tb-key' }],
+      uploadNzbDirectly,
+    });
+    (addon as any).getSearchMetadata = async () => ({
+      primaryTitle: 'Test Movie',
+      titles: ['Test Movie'],
+      type: 'movie',
+    });
+    (addon as any).performSearch = async () => ({
+      results: [
+        {
+          title: 'Test.Movie.2025.1080p',
+          enclosure: [
+            {
+              url: NZB_URL,
+              type: 'application/x-nzb',
+              length: 1024,
+            },
+          ],
+          size: 1024,
+        },
+      ],
+      meta: {
+        searchType: 'id',
+        capabilities: { server: { title: 'TestIndexer' } },
+      },
+    });
+    return addon;
+  }
+
+  it('sets uploadDirectly=true and preserves raw URL when enabled', async () => {
+    setUploadEnabled(true);
+    const addon = createAddon(true);
+    const nzbs = await (addon as any)._searchNzbs({
+      type: 'movie',
+      id: 'tt1234567',
+    });
+    assert.equal(nzbs.length, 1);
+    assert.equal(nzbs[0].nzb, NZB_URL);
+    assert.equal(nzbs[0].uploadDirectly, true);
+  });
+
+  it('does not set uploadDirectly when global toggle is disabled', async () => {
+    setUploadEnabled(false);
+    const addon = createAddon(true);
+    const nzbs = await (addon as any)._searchNzbs({
+      type: 'movie',
+      id: 'tt1234567',
+    });
+    assert.equal(nzbs.length, 1);
+    assert.equal(nzbs[0].nzb, NZB_URL);
+    assert.equal(nzbs[0].uploadDirectly, undefined);
+  });
+});
+
+describe('UsenetInfoSchema & PlaybackInfoSchema', () => {
+  it('preserves uploadDirectly flag through schema parsing', () => {
+    const parsedFileInfo = FileInfoSchema.parse({
+      type: 'usenet',
+      hash: 'abc123',
+      nzb: NZB_URL,
+      uploadDirectly: true,
+    });
+    assert.equal(parsedFileInfo.type, 'usenet');
+    assert.equal(parsedFileInfo.uploadDirectly, true);
+
+    const parsedPlaybackInfo = PlaybackInfoSchema.parse({
+      type: 'usenet',
+      hash: 'abc123',
+      nzb: NZB_URL,
+      uploadDirectly: true,
+    });
+    assert.equal(parsedPlaybackInfo.type, 'usenet');
+    assert.equal(parsedPlaybackInfo.uploadDirectly, true);
+  });
+});
+
+describe('TorboxDebridService.addNzb', () => {
+  function makeTorboxService() {
+    const service = new TorboxDebridService({ token: 'fake-token' });
+    const calls: Array<{ apiVersion: string; body: Record<string, unknown> }> =
+      [];
+    (service as any).torboxApi = {
+      usenet: {
+        createUsenetDownload: async (
+          apiVersion: string,
+          body: Record<string, unknown>
+        ) => {
+          calls.push({ apiVersion, body });
+          return {
+            data: { data: { usenetdownloadId: 42 } },
+            metadata: { status: 200, statusText: 'OK', headers: {} },
+          };
+        },
+      },
+    };
+    (service as any).listNzbs = async () => [
+      {
+        id: '42',
+        hash: 'abc',
+        name: 'Test.Release',
+        status: 'downloaded',
+        files: [],
+      },
+    ];
+    return { service, calls };
+  }
+
+  it('uploads raw NZB ArrayBuffer via file field when uploadDirectly is enabled', async () => {
+    setUploadEnabled(true);
+    const controller = new AbortController();
+    let grabbedSignal: AbortSignal | undefined;
+    downloadManager.grabNzb = async (_url, opts) => {
+      grabbedSignal = opts?.signal;
+      return SAMPLE_NZB;
+    };
+
+    const { service, calls } = makeTorboxService();
+    const download = await service.addNzb(
+      NZB_URL,
+      'Test.Release.nzb',
+      true,
+      controller.signal
+    );
+
+    assert.equal(download.id, '42');
+    assert.equal(grabbedSignal, controller.signal);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].apiVersion, 'v1');
+    assert.equal(calls[0].body.name, 'Test.Release.nzb');
+    assert.equal(calls[0].body.link, undefined);
+    assert.ok(calls[0].body.file instanceof ArrayBuffer);
+    assert.equal(
+      Buffer.from(calls[0].body.file as ArrayBuffer).toString('utf8'),
+      SAMPLE_NZB.toString('utf8')
+    );
+  });
+
+  it('passes NZB link when uploadDirectly is false', async () => {
+    setUploadEnabled(true);
+    let grabbed = false;
+    downloadManager.grabNzb = async () => {
+      grabbed = true;
+      return SAMPLE_NZB;
+    };
+
+    const { service, calls } = makeTorboxService();
+    await service.addNzb(NZB_URL, 'Test.Release.nzb', false);
+
+    assert.equal(grabbed, false);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].body.link, NZB_URL);
+    assert.equal(calls[0].body.file, undefined);
+  });
+});
+
+describe('StremThruService.addNzb', () => {
+  function makeStremThruService() {
+    const service = new StremThruService({
+      serviceName: 'stremthru_newz',
+      stremthru: { baseUrl: 'http://stremthru.test', token: 'fake' },
+      capabilities: { torrents: false, usenet: true },
+    });
+    const calls: Array<Record<string, unknown>> = [];
+    (service as any).stremthru = {
+      store: {
+        addNewz: async (body: Record<string, unknown>) => {
+          calls.push(body);
+          return { data: { id: 'nzb-1', hash: 'h1', status: 'downloaded' } };
+        },
+      },
+    };
+    (service as any).getNzb = async () => ({
+      id: 'nzb-1',
+      hash: 'h1',
+      name: 'Test.Release',
+      status: 'downloaded',
+      files: [],
+    });
+    return { service, calls };
+  }
+
+  it('uploads a File with application/x-nzb when uploadDirectly is enabled', async () => {
+    setUploadEnabled(true);
+    downloadManager.grabNzb = async () => SAMPLE_NZB;
+
+    const { service, calls } = makeStremThruService();
+    const download = await service.addNzb(NZB_URL, 'Test.Release.nzb', true);
+
+    assert.equal(download.id, 'nzb-1');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].link, undefined);
+    assert.ok(calls[0].file instanceof File);
+    const uploaded = calls[0].file as File;
+    assert.equal(uploaded.name, 'Test.Release.nzb');
+    assert.equal(uploaded.type, 'application/x-nzb');
+    assert.equal(await uploaded.text(), SAMPLE_NZB.toString('utf8'));
+  });
+
+  it('passes link when uploadDirectly is false', async () => {
+    setUploadEnabled(true);
+    const { service, calls } = makeStremThruService();
+    await service.addNzb(NZB_URL, 'Test.Release.nzb', false);
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].link, NZB_URL);
+    assert.equal(calls[0].file, undefined);
+  });
+});

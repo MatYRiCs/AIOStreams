@@ -395,6 +395,60 @@ describe('TorboxDebridService.addNzb', () => {
     assert.equal(second[0].hash, urlHash);
     assert.equal(second[0].status, 'cached');
   });
+
+  it('marks direct-uploaded and manually-uploaded NZBs in TorBox library as cached+library even when checkcached returns empty', async () => {
+    setUploadEnabled(true);
+    const directUrl =
+      'https://indexer.example/getnzb/owned-direct.nzb?i=1&r=secret';
+    const directUrlHash = hashNzbUrl(directUrl, false);
+    const directFileHash = 'feedface00112233445566778899aabb';
+    const manualUrl =
+      'https://indexer.example/getnzb/owned-manual.nzb?i=1&r=secret';
+    const manualUrlHash = hashNzbUrl(manualUrl, false);
+
+    downloadManager.grabNzb = async () => SAMPLE_NZB;
+
+    const { service } = makeTorboxService();
+    (service as any).torboxApi.usenet.createUsenetDownload = async () => ({
+      data: { data: { usenetdownloadId: 88, hash: directFileHash } },
+      metadata: { status: 200, statusText: 'OK', headers: {} },
+    });
+    (service as any).torboxApi.usenet.getUsenetCachedAvailability =
+      async () => ({
+        data: { success: true, data: [] },
+        metadata: { status: 200, statusText: 'OK', headers: {} },
+      });
+    (service as any).listNzbs = async () => [
+      {
+        id: 88,
+        hash: directFileHash,
+        name: 'Clayface.2026.2160p-Kitsune',
+        status: 'downloaded',
+      },
+      {
+        id: 89,
+        hash: 'manualfilehash999',
+        name: 'Manual.Upload.2026.2160p-GROUP',
+        status: 'downloaded',
+      },
+    ];
+
+    await service.addNzb(directUrl, 'Clayface.2026.2160p-Kitsune', true);
+
+    const results = await service.checkNzbs(
+      [
+        { name: 'Different.Title', hash: directUrlHash },
+        { name: 'Manual.Upload.2026.2160p-GROUP', hash: manualUrlHash },
+      ],
+      true
+    );
+
+    const byHash = new Map(results.map((r) => [r.hash, r]));
+    assert.equal(byHash.get(directUrlHash)?.status, 'cached');
+    assert.equal(byHash.get(directUrlHash)?.library, true);
+    assert.equal(byHash.get(manualUrlHash)?.status, 'cached');
+    assert.equal(byHash.get(manualUrlHash)?.library, true);
+  });
 });
 
 describe('StremThruService.addNzb', () => {

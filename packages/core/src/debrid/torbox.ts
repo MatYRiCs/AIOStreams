@@ -260,38 +260,96 @@ export class TorboxDebridService
     );
   }
 
+  private static normalizeNzbName(name?: string): string | undefined {
+    const cleaned = name
+      ?.trim()
+      .replace(/\.nzb$/i, '')
+      .toLowerCase();
+    return cleaned || undefined;
+  }
+
+  private invalidateUsenetLibraryCache(): Promise<void> {
+    const cacheKey = `torbox:usenet:${getSimpleTextHash(this.config.token)}`;
+    return TorboxDebridService.libraryCache
+      .delete(cacheKey)
+      .then(() => undefined)
+      .catch(() => undefined);
+  }
+
   public async checkNzbs(
-    nzbs: { name?: string; hash?: string }[]
+    nzbs: { name?: string; hash?: string }[],
+    checkOwned: boolean = true
   ): Promise<DebridDownload[]> {
     nzbs = nzbs.filter((nzb) => nzb.hash);
     if (nzbs.length === 0) {
       return [];
     }
+
+    const ownedByHash = new Map<string, DebridDownload>();
+    const ownedByName = new Map<string, DebridDownload>();
+    if (checkOwned) {
+      try {
+        const ownedItems = await this.listNzbs();
+        for (const item of ownedItems) {
+          if (item.status !== 'downloaded') continue;
+          if (item.hash) {
+            ownedByHash.set(item.hash.toLowerCase(), item);
+          }
+          const normName = TorboxDebridService.normalizeNzbName(item.name);
+          if (normName && !ownedByName.has(normName)) {
+            ownedByName.set(normName, item);
+          }
+        }
+      } catch (error) {
+        logger.debug(`Failed to list TorBox usenet library for checkOwned`, {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
     const aliasCache = TorboxDebridService.getDirectUploadHashAliasCache();
     const cachedResults: DebridDownload[] = [];
+    const matchedUrlHashes = new Set<string>();
+    const ownedByUrlHash = new Map<string, DebridDownload>();
     const hashesToCheck = new Set<string>();
     const queryHashToUrlHashes = new Map<string, string[]>();
+    let aliasHits = 0;
 
-    for (const { hash } of nzbs as { hash: string }[]) {
+    for (const { name, hash } of nzbs as { name?: string; hash: string }[]) {
       const alias = await aliasCache.get(hash).catch(() => undefined);
+      if (alias) aliasHits++;
       const queryHash = alias ?? hash;
       const list = queryHashToUrlHashes.get(queryHash) ?? [];
       list.push(hash);
       queryHashToUrlHashes.set(queryHash, list);
 
+      const ownedMatch =
+        ownedByHash.get(queryHash.toLowerCase()) ??
+        ownedByHash.get(hash.toLowerCase()) ??
+        (name
+          ? ownedByName.get(TorboxDebridService.normalizeNzbName(name) ?? '')
+          : undefined);
+      if (ownedMatch) {
+        ownedByUrlHash.set(hash, ownedMatch);
+      }
+
       const cacheKey = getSimpleTextHash(queryHash);
       const cached =
         await TorboxDebridService.instantAvailabilityCache.get(cacheKey);
       if (cached) {
-        cachedResults.push(queryHash === hash ? cached : { ...cached, hash });
+        matchedUrlHashes.add(hash);
+        cachedResults.push({
+          ...cached,
+          hash,
+          library: cached.library || Boolean(ownedMatch),
+        });
       } else {
         hashesToCheck.add(queryHash);
       }
     }
 
+    const newResults: DebridDownload[] = [];
     if (hashesToCheck.size > 0) {
-      const newResults: DebridDownload[] = [];
-
       try {
         const result = await this.torboxApi.usenet.getUsenetCachedAvailability(
           this.apiVersion,
@@ -347,11 +405,12 @@ export class TorboxDebridService
               baseItem.hash,
             ];
             for (const urlHash of urlHashes) {
-              newResults.push(
-                urlHash === baseItem.hash
-                  ? baseItem
-                  : { ...baseItem, hash: urlHash }
-              );
+              matchedUrlHashes.add(urlHash);
+              newResults.push({
+                ...baseItem,
+                hash: urlHash,
+                library: ownedByUrlHash.has(urlHash),
+              });
             }
           } else {
             newResults.push(baseItem);
@@ -360,11 +419,32 @@ export class TorboxDebridService
       } catch (error: any) {
         throw convertTorBoxError(error);
       }
-
-      return [...cachedResults, ...newResults];
     }
 
-    return cachedResults;
+    // Include completed items found in the user's own TorBox usenet library
+    // (covers direct file-uploaded NZBs and manually uploaded NZBs even when
+    // TorBox's URL-based checkcached endpoint does not return them).
+    const ownedFallbackResults: DebridDownload[] = [];
+    for (const [urlHash, owned] of ownedByUrlHash.entries()) {
+      if (matchedUrlHashes.has(urlHash)) continue;
+      ownedFallbackResults.push({
+        id: owned.id,
+        hash: urlHash,
+        name: owned.name,
+        status: 'cached',
+        library: true,
+        files: owned.files,
+      });
+    }
+
+    logger.debug(`Checked TorBox usenet availability`, {
+      checked: nzbs.length,
+      aliasHits,
+      checkCachedMatches: cachedResults.length + newResults.length,
+      ownedLibraryMatches: ownedByUrlHash.size,
+    });
+
+    return [...cachedResults, ...newResults, ...ownedFallbackResults];
   }
 
   public async addNzb(
@@ -428,6 +508,10 @@ export class TorboxDebridService
               })
             );
         }
+      }
+
+      if (download?.status === 'downloaded') {
+        await this.invalidateUsenetLibraryCache();
       }
 
       return download;
@@ -627,7 +711,13 @@ export class TorboxDebridService
 
       for (const usenetDownload of items) {
         let status: DebridDownload['status'] = 'queued';
-        if (usenetDownload.downloadFinished && usenetDownload.downloadPresent) {
+        if (
+          usenetDownload.downloadFinished &&
+          (usenetDownload.downloadPresent ||
+            usenetDownload.downloadState
+              ?.toLowerCase()
+              .startsWith('direct unpack: completed'))
+        ) {
           status = 'downloaded';
         } else if (usenetDownload.progress && usenetDownload.progress > 0) {
           status = 'downloading';
@@ -920,6 +1010,7 @@ export class TorboxDebridService
           );
           if (usenetDownloadInList.status === 'downloaded') {
             usenetDownload = usenetDownloadInList;
+            await this.invalidateUsenetLibraryCache();
             break;
           }
           if (
